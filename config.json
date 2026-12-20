@@ -1,5 +1,6 @@
 {
-  "watch": ["Tartuffe", "Fosforlu Cevriye", "Gözlerimi Kaparım Vazifemi Yaparım"],
+  "watch": ["Fosforlu Cevriye", "Yoldan Çıkan Oyun", "Tartuffe"],
+  "months": [12, 1],
   "organizer_contains": "ibb",
   "notify_new_sessions": true,
   "interval_seconds": 30

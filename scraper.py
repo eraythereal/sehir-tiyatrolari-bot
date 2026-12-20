@@ -13,13 +13,17 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 
-def fetch(url, timeout=30):
+def fetch(url, timeout=15):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "tr-TR,tr;q=0.9"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="replace")
 
 
 TR = timezone(timedelta(hours=3))
+_MONTHS_TR = (
+    "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+    "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+)
 
 
 def page_age(page):
@@ -31,14 +35,14 @@ def page_age(page):
     return (datetime.now(TR) - datetime(y, mo, d, h, mi, s, tzinfo=TR)).total_seconds()
 
 
-def fetch_fresh(url, max_age=90, attempts=6):
+def fetch_fresh(url, max_age=90, attempts=6, timeout=15):
     """Site sayfaları önbelleğe alıyor (bazen 40+ dk eski). Her denemede rastgele çerezle farklı
     bir önbellek kopyası isteyip en tazesini döner."""
     best, best_age = None, None
     for _ in range(attempts):
         req = urllib.request.Request(url, headers={
             "User-Agent": UA, "Accept-Language": "tr-TR,tr;q=0.9", "Cookie": "cb=" + uuid.uuid4().hex})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             page = r.read().decode("utf-8", errors="replace")
         age = page_age(page)
         if age is None:
@@ -75,6 +79,20 @@ def search_plays(term):
     return out
 
 
+def _format_date(start_iso, fallback_d):
+    """data-start ISO tarihinden okunaklı Türkçe tarih üretir (örn. '23 Aralık Çarşamba')."""
+    if start_iso:
+        try:
+            dt = datetime.fromisoformat(start_iso)
+            base = f"{dt.day} {_MONTHS_TR[dt.month]}"
+            if fallback_d and not re.search(rf"\b{dt.day}\b", fallback_d):
+                return f"{base} {fallback_d}"
+            return base
+        except ValueError:
+            pass
+    return fallback_d
+
+
 def list_sessions(play_url):
     """Bir oyunun seanslarını döner: [{id, date, time, venue, available, button}]."""
     page = fetch_fresh(play_url)
@@ -84,9 +102,13 @@ def list_sessions(play_url):
     poster = html.unescape(poster.group(1)) if poster else ""
     sessions = []
     rows = re.finditer(
-        r'<div class="row" id="seans-(\d+)">(.*?)(?=<div class="row" id="seans-|</section>)', page, re.S)
+        r'<div class="row[^"]*" id="seans-(\d+)"([^>]*)>(.*?)(?=<div class="row[^"]*" id="seans-|</section>)',
+        page, re.S)
     for m in rows:
-        body = m.group(2)
+        sid, attrs, body = m.group(1), m.group(2), m.group(3)
+        start = re.search(r'data-start="([^"]+)"', attrs)
+        status_m = re.search(r'data-status="([^"]+)"', attrs)
+        status = status_m.group(1).lower() if status_m else ""
         d = re.search(r'class="d">(.*?)<', body)
         tm = re.search(r'class="tm">(.*?)<', body)
         venue = re.search(r'class="vl">.*?<a[^>]*>(.*?)</a>', body, re.S)
@@ -96,18 +118,26 @@ def list_sessions(play_url):
         label = html.unescape(re.sub(r"\s+", " ", btn.group(1))).strip() if btn else ""
         org = re.search(r'class="td">Organizasyon:\s*(.*?)<', body)
         sold_out = "sold-out" in tag or "disabled" in tag
+        available = (status == "onsale" and not sold_out) if status else (not sold_out)
+        start_iso = start.group(1) if start else ""
+        try:
+            month = datetime.fromisoformat(start_iso).month if start_iso else None
+        except ValueError:
+            month = None
+        date_text = _format_date(start_iso, html.unescape(d.group(1)).strip() if d else "")
         sessions.append({
             "poster": poster,
             "name": title,
             "org": html.unescape(org.group(1)).strip() if org else "",
-            "id": m.group(1),
-            "date": html.unescape(d.group(1)) if d else "",
+            "id": sid,
+            "month": month,
+            "date": date_text,
             "time": tm.group(1) if tm else "",
             "venue": html.unescape(venue.group(1)).strip() if venue else "",
-            "available": not sold_out,
+            "available": available,
             "button": label,
             "tag": re.sub(r"\s+", " ", tag),
-            "url": f"{play_url}/{m.group(1)}",
+            "url": f"{play_url}/{sid}",
         })
     return sessions
 

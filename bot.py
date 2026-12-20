@@ -60,10 +60,13 @@ def watched(name, patterns):
 
 
 def discover_plays(cfg):
-    """Takip edilecek oyun adreslerini bulur: mekan sayfası + her takip terimi için arama."""
+    """Takip edilecek oyun adreslerini bulur: mekan sayfası + her takip terimi için arama.
+    Döner: (plays_dict, ok_count)."""
     plays = {}
+    ok = 0
     try:
         plays.update(scraper.list_plays())
+        ok += 1
     except Exception as e:  # noqa
         print("Mekan sayfası alınamadı:", e)
     patterns = cfg.get("watch", [])
@@ -71,28 +74,36 @@ def discover_plays(cfg):
         try:
             for url, slug_name in scraper.search_plays(term).items():
                 plays.setdefault(url, slug_name)
+            ok += 1
         except Exception as e:  # noqa
             print("Arama başarısız:", term, e)
-    return {u: n for u, n in plays.items() if watched(n, patterns)}
+    return {u: n for u, n in plays.items() if watched(n, patterns)}, ok
 
 
 def check_once(cfg, state):
-    """Bir tur kontrol. state: {session_id: bool(available)}. Döner: değişti mi."""
+    """Bir tur kontrol. state: {session_id: bool(available)}. Döner: (changed, ok_fetches, total_sessions)."""
     changed = False
     baseline = not state.get("_init")
     seen = state.setdefault("sessions", {})
-    plays = discover_plays(cfg)
+    plays, ok_discover = discover_plays(cfg)
     if not plays:
-        return False
+        return False, ok_discover, 0
     org_filter = norm(cfg.get("organizer_contains", ""))
+    months = set(cfg.get("months") or [])
+    ok_pages = 0
+    total_sessions = 0
     for url, name in plays.items():
         try:
             sessions = scraper.list_sessions(url)
+            ok_pages += 1
+            total_sessions += len(sessions)
         except Exception as e:  # noqa
             print("Oyun sayfası alınamadı:", name, e)
             continue
         for s in sessions:
             if org_filter and org_filter not in norm(s["org"]):
+                continue
+            if months and s.get("month") not in months:
                 continue
             name = s.get("name") or name
             prev = seen.get(s["id"])
@@ -114,7 +125,7 @@ def check_once(cfg, state):
     if baseline:
         state["_init"] = True
         changed = True
-    return changed
+    return changed, ok_discover + ok_pages, total_sessions
 
 
 def main():
@@ -126,8 +137,28 @@ def main():
     if not state.get("_init") and os.environ.get("TELEGRAM_BOT_TOKEN"):
         w = ", ".join(cfg.get("watch", [])) or "tüm oyunlar"
         telegram(f"✅ Şehir Tiyatroları botu başladı.\nTakip: {w}")
+    net_fails = 0
+    zero_streak = 0
     while True:
-        if check_once(cfg, state):
+        changed, ok_fetches, total_sessions = check_once(cfg, state)
+        if ok_fetches == 0:
+            net_fails += 1
+            if net_fails >= 3:
+                print("Art arda 3 tur bağlantı başarısız, yeni runner için erken çıkılıyor.")
+                break
+        else:
+            net_fails = 0
+            if total_sessions > 0:
+                zero_streak = 0
+                if state.pop("_zero_warned", None):
+                    changed = True
+            else:
+                zero_streak += 1
+                if zero_streak >= 10 and not state.get("_zero_warned"):
+                    telegram("⚠️ Takip edilen oyunlarda 10 turdur hiç seans bulunamadı. Site yapısı değişmiş olabilir.")
+                    state["_zero_warned"] = True
+                    changed = True
+        if changed:
             STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
         if time.time() + interval >= deadline:
             break
